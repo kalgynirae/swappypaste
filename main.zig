@@ -13,9 +13,8 @@ const ClipboardTool = enum {
     wl_clipboard,
 };
 
-const ExtraModifiers = enum {
-    none,
-    shift,
+const PromptTool = enum {
+    fuzzel,
 };
 
 const TypeTool = enum {
@@ -23,6 +22,11 @@ const TypeTool = enum {
 };
 
 const Actions = std.ArrayList([]const u8);
+
+const ExtraModifiers = enum {
+    none,
+    shift,
+};
 
 fn printHelp(io: Io, file: std.Io.File) !void {
     var buffer: [4096]u8 = undefined;
@@ -45,6 +49,7 @@ fn printHelp(io: Io, file: std.Io.File) !void {
 
 var clipboard_tool: ClipboardTool = undefined;
 var extra_modifiers: ExtraModifiers = .none;
+var prompt_tool: PromptTool = undefined;
 var type_tool: TypeTool = undefined;
 
 pub fn main(init: std.process.Init) !u8 {
@@ -74,6 +79,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     clipboard_tool = try detectClipboardTool(io);
     std.log.info("Detected clipboard tool: {t}", .{clipboard_tool});
+
+    prompt_tool = try detectPromptTool(io);
+    std.log.info("Detected prompt tool: {t}", .{prompt_tool});
 
     type_tool = try detectTypeTool(io);
     std.log.info("Detected type tool: {t}", .{type_tool});
@@ -140,6 +148,11 @@ fn detectClipboardTool(io: Io) !ClipboardTool {
     return error.ClipboardToolNotFound;
 }
 
+fn detectPromptTool(io: Io) !PromptTool {
+    if (try canSpawn(io, &.{ "fuzzel", "--version" })) return .fuzzel;
+    return error.PromptToolNotFound;
+}
+
 fn detectTypeTool(io: Io) !TypeTool {
     if (try canSpawn(io, &.{ "wtype", "" })) return .wtype;
     return error.TypeToolNotFound;
@@ -161,14 +174,16 @@ fn parsePrNumber(gpa: Allocator, text: []const u8) !?[]const u8 {
 
 fn appendPrActions(gpa: Allocator, actions: *Actions, pr: []const u8) !void {
     try actions.appendSlice(gpa, &[_][]const u8{
-        try std.fmt.allocPrint(gpa, "PR link: [#{0s}](https://app.graphite.com/github/pr/braidlending/braid/{0s})", .{pr}),
+        try std.fmt.allocPrint(gpa, "PR Graphite link: [#{0s}](https://app.graphite.com/github/pr/braidlending/fusion/{0s})", .{pr}),
+        try std.fmt.allocPrint(gpa, "PR Graphite url: https://app.graphite.com/github/pr/braidlending/fusion/{s}", .{pr}),
+        try std.fmt.allocPrint(gpa, "PR GitHub link: [#{0s}](https://github.com/braidlending/fusion/pull/{0s})", .{pr}),
+        try std.fmt.allocPrint(gpa, "PR GitHub url: https://github.com/braidlending/fusion/pull/{s}", .{pr}),
         try std.fmt.allocPrint(gpa, "PR number: #{s}", .{pr}),
-        try std.fmt.allocPrint(gpa, "PR url: https://app.graphite.com/github/pr/braidlending/braid/{s}", .{pr}),
     });
 }
 
 fn parseTicketNumber(gpa: Allocator, text: []const u8) !?[]const u8 {
-    var regex = try Regex.compile(gpa, "[A-Z]{2,3}-\\d+");
+    var regex = try Regex.compile(gpa, "[A-Z]{2,4}-\\d+");
     defer regex.deinit();
 
     if (try regex.find(text)) |match| {
@@ -233,6 +248,12 @@ fn writeClipboard(io: Io, text: []const u8) !void {
 }
 
 fn prompt(gpa: Allocator, io: Io, actions: *Actions) !?[]const u8 {
+    return switch (prompt_tool) {
+        .fuzzel => fuzzel(gpa, io, actions),
+    };
+}
+
+fn fuzzel(gpa: Allocator, io: Io, actions: *Actions) !?[]const u8 {
     const argv = [_][]const u8{ "fuzzel", "--dmenu", "--minimal-lines" };
     var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .pipe, .stdout = .pipe });
 
