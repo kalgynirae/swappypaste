@@ -5,20 +5,35 @@ const Io = std.Io;
 const Regex = @import("regex").Regex;
 
 const Mode = enum {
+    help,
     offer,
     swap,
 };
 
 const ClipboardTool = enum {
+    none,
     wl_clipboard,
 };
 
+const InputTool = enum {
+    none,
+    wtype,
+};
+
 const PromptTool = enum {
+    none,
     fuzzel,
 };
 
-const TypeTool = enum {
-    wtype,
+const ToolStatus = enum {
+    detected,
+    not_detected,
+};
+
+const ToolStatuses = struct {
+    clipboard_wl_clipboard: ToolStatus,
+    input_wtype: ToolStatus,
+    prompt_fuzzel: ToolStatus,
 };
 
 const Actions = std.ArrayList([]const u8);
@@ -41,16 +56,50 @@ fn printHelp(io: Io, file: std.Io.File) !void {
         \\  swap      Swap the selected text with the clipboard contents
         \\
         \\Options:
+        \\  --tool    Override tool detection (TODO: not implemented yet)
         \\  --shift   Use Shift when typing Ctrl+C and Ctrl+V (for terminals)
         \\
+        \\
     );
+    try writer.writeAll(
+        \\Detected Tools:
+        \\
+    );
+    try writer.writeAll("  clipboard: ");
+    inline for (@typeInfo(ClipboardTool).@"enum".field_names[1..], 0..) |name, i| {
+        if (i != 0) try writer.writeAll(", ");
+        switch (@field(tools, "clipboard_" ++ name)) {
+            .detected => try writer.print("✓ {s}", .{name}),
+            .not_detected => try writer.print("✗ {s}", .{name}),
+        }
+    }
+    try writer.writeAll("\n");
+    try writer.writeAll("  input: ");
+    inline for (@typeInfo(InputTool).@"enum".field_names[1..], 0..) |name, i| {
+        if (i != 0) try writer.writeAll(", ");
+        switch (@field(tools, "input_" ++ name)) {
+            .detected => try writer.print("✓ {s}", .{name}),
+            .not_detected => try writer.print("✗ {s}", .{name}),
+        }
+    }
+    try writer.writeAll("\n");
+    try writer.writeAll("  prompt: ");
+    inline for (@typeInfo(PromptTool).@"enum".field_names[1..], 0..) |name, i| {
+        if (i != 0) try writer.writeAll(", ");
+        switch (@field(tools, "prompt_" ++ name)) {
+            .detected => try writer.print("✓ {s}", .{name}),
+            .not_detected => try writer.print("✗ {s}", .{name}),
+        }
+    }
+    try writer.writeAll("\n");
     try writer.flush();
 }
 
+var tools: ToolStatuses = undefined;
 var clipboard_tool: ClipboardTool = undefined;
-var extra_modifiers: ExtraModifiers = .none;
 var prompt_tool: PromptTool = undefined;
-var type_tool: TypeTool = undefined;
+var input_tool: InputTool = undefined;
+var extra_modifiers: ExtraModifiers = .none;
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -63,8 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help")) {
-            try printHelp(io, .stdout());
-            return 0;
+            mode = .help;
         } else if (mode == null and std.mem.eql(u8, arg, "offer")) {
             mode = .offer;
         } else if (mode == null and std.mem.eql(u8, arg, "swap")) {
@@ -77,16 +125,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
-    clipboard_tool = try detectClipboardTool(io);
-    std.log.info("Detected clipboard tool: {t}", .{clipboard_tool});
-
-    prompt_tool = try detectPromptTool(io);
-    std.log.info("Detected prompt tool: {t}", .{prompt_tool});
-
-    type_tool = try detectTypeTool(io);
-    std.log.info("Detected type tool: {t}", .{type_tool});
+    try detectTools(io);
 
     if (mode) |m| switch (m) {
+        .help => try printHelp(io, .stdout()),
         .offer => try offer(gpa, io),
         .swap => try swap(gpa, io),
     } else {
@@ -99,7 +141,7 @@ pub fn main(init: std.process.Init) !u8 {
 fn offer(gpa: Allocator, io: Io) !void {
     const text = try readClipboard(gpa, io);
     defer gpa.free(text);
-    std.log.debug("Text from clipboard: {s}", .{text});
+    std.log.debug("Text from clipboard: {q}", .{text});
 
     var actions: Actions = .empty;
     defer {
@@ -143,19 +185,15 @@ fn canSpawn(io: Io, argv: []const []const u8) !bool {
     return true;
 }
 
-fn detectClipboardTool(io: Io) !ClipboardTool {
-    if (try canSpawn(io, &.{ "wl-copy", "--help" })) return .wl_clipboard;
-    return error.ClipboardToolNotFound;
-}
-
-fn detectPromptTool(io: Io) !PromptTool {
-    if (try canSpawn(io, &.{ "fuzzel", "--version" })) return .fuzzel;
-    return error.PromptToolNotFound;
-}
-
-fn detectTypeTool(io: Io) !TypeTool {
-    if (try canSpawn(io, &.{ "wtype", "" })) return .wtype;
-    return error.TypeToolNotFound;
+fn detectTools(io: Io) !void {
+    tools = .{
+        .clipboard_wl_clipboard = if (try canSpawn(io, &.{ "wl-copy", "--help" })) .detected else .not_detected,
+        .input_wtype = if (try canSpawn(io, &.{ "wtype", "" })) .detected else .not_detected,
+        .prompt_fuzzel = if (try canSpawn(io, &.{ "fuzzel", "--version" })) .detected else .not_detected,
+    };
+    clipboard_tool = if (tools.clipboard_wl_clipboard == .detected) .wl_clipboard else .none;
+    input_tool = if (tools.input_wtype == .detected) .wtype else .none;
+    prompt_tool = if (tools.prompt_fuzzel == .detected) .fuzzel else .none;
 }
 
 fn parsePrNumber(gpa: Allocator, text: []const u8) !?[]const u8 {
@@ -206,6 +244,13 @@ fn appendTicketActions(gpa: Allocator, actions: *Actions, ticket: []const u8) !v
 }
 
 fn readClipboard(gpa: Allocator, io: Io) ![]const u8 {
+    return switch (clipboard_tool) {
+        .none => return error.NoClipboardToolDetected,
+        .wl_clipboard => wlPaste(gpa, io),
+    };
+}
+
+fn wlPaste(gpa: Allocator, io: Io) ![]const u8 {
     const argv = [_][]const u8{ "wl-paste", "--type=text", "--no-newline" };
     var child = try std.process.spawn(io, .{ .argv = &argv, .stdout = .pipe });
 
@@ -226,6 +271,13 @@ fn readClipboard(gpa: Allocator, io: Io) ![]const u8 {
 }
 
 fn writeClipboard(io: Io, text: []const u8) !void {
+    return switch (clipboard_tool) {
+        .none => return error.NoClipboardToolDetected,
+        .wl_clipboard => wlCopy(io, text),
+    };
+}
+
+fn wlCopy(io: Io, text: []const u8) !void {
     const argv = [_][]const u8{"wl-copy"};
     var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .pipe });
 
@@ -249,6 +301,7 @@ fn writeClipboard(io: Io, text: []const u8) !void {
 
 fn prompt(gpa: Allocator, io: Io, actions: *Actions) !?[]const u8 {
     return switch (prompt_tool) {
+        .none => return error.NoPromptToolDetected,
         .fuzzel => fuzzel(gpa, io, actions),
     };
 }
@@ -291,29 +344,43 @@ fn fuzzel(gpa: Allocator, io: Io, actions: *Actions) !?[]const u8 {
 fn swap(gpa: Allocator, io: Io) !void {
     const original_text = try readClipboard(gpa, io);
     defer gpa.free(original_text);
-    std.log.debug("Text to be pasted: {s}", .{original_text});
+    std.log.debug("Original clipboard text: {q}", .{original_text});
 
+    std.log.debug("Triggering copy...", .{});
     try triggerCopy(io);
     const new_text = try readClipboard(gpa, io);
     defer gpa.free(new_text);
-    std.log.debug("Text just copied: {s}", .{new_text});
+    std.log.debug("New clipboard text: {q}", .{new_text});
 
+    if (std.mem.eql(u8, original_text, new_text) or new_text.len == 0)
+        return error.NewTextIdenticalOrEmpty;
+
+    std.log.debug("Restoring clipboard to original text...", .{});
     try writeClipboard(io, original_text);
+    std.log.debug("Triggering paste...", .{});
     try triggerPaste(io);
+    std.log.debug("Restoring clipboard to new text...", .{});
     try writeClipboard(io, new_text);
 }
 
 fn paste(gpa: Allocator, io: Io, text: []const u8) !void {
     const original_text = try readClipboard(gpa, io);
     defer gpa.free(original_text);
+    std.log.debug("Original clipboard text: {q}", .{original_text});
 
+    std.log.debug("Writing new text to clipboard: {q}", .{text});
     try writeClipboard(io, text);
+    std.log.debug("Triggering paste...", .{});
     try triggerPaste(io);
+    std.log.debug("Restoring clipboard to original text...", .{});
     try writeClipboard(io, original_text);
 }
 
 fn triggerCopy(io: Io) !void {
-    switch (type_tool) {
+    if (try std.Io.File.stderr().isTty(io))
+        std.log.warn("stderr appears to be a TTY. The generated Ctrl+C may terminate this program if your terminal is focused!", .{});
+    switch (input_tool) {
+        .none => return error.NoInputToolDetected,
         .wtype => {
             wtype(io, .{
                 .ctrl = true,
@@ -328,7 +395,8 @@ fn triggerCopy(io: Io) !void {
 }
 
 fn triggerPaste(io: Io) !void {
-    switch (type_tool) {
+    switch (input_tool) {
+        .none => return error.NoInputToolDetected,
         .wtype => {
             wtype(io, .{
                 .ctrl = true,
